@@ -14,8 +14,7 @@ try {
     $env:CARGO_TARGET_DIR = Join-Path $projectRoot 'local/public-build'
     Push-Location $projectRoot
     try {
-        cargo build --locked --release
-        if ($LASTEXITCODE -ne 0) { throw 'CLI build failed' }
+        & "$PSScriptRoot/build-windows-cli.ps1"
         cargo build --manifest-path src-tauri/Cargo.toml --locked --release --features custom-protocol
         if ($LASTEXITCODE -ne 0) { throw 'Desktop build failed' }
     } finally { Pop-Location }

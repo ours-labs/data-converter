@@ -6,6 +6,7 @@ import {readFileSync} from 'node:fs';
 import {JSDOM} from 'jsdom';
 import {createTranslator,readLanguage,saveLanguage,translate,STORAGE_KEY} from './i18n.mjs';
 import {canAdvance,periodValid,splitValid} from './state.mjs';
+import {boundary,systemZone,zones} from './timezone.mjs';
 const html=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const source=readFileSync(new URL('./app.js',import.meta.url),'utf8');
 function page(){return new JSDOM(html,{url:'http://localhost',runScripts:'outside-only',pretendToBeVisual:true});}
@@ -32,7 +33,7 @@ test('動的な完了・容量不足・確認メッセージの値は翻訳し�
 test('アプリ実装で接続状態・設定名・プレビューを保持して切り替える',async()=>{
  const {window:w}=page();w.scrollTo=()=>{};Object.assign(w,{parseSSH,connectionFields});w.createTranslator=createTranslator;w.canAdvance=canAdvance;w.periodValid=periodValid;w.splitValid=splitValid;
  const requests=[];w.__TAURI__={core:{invoke:async(name,args)=>{requests.push([name,args]);if(name==='profiles')return {'完了':{}};if(args.action==='ssh')return {};if(args.action==='databases')return {names:['完了'],current:'完了'};if(args.action==='list')return [['public','接続設定','完了','text']];if(args.action==='preview')return {columns:['完了'],rows:[['接続設定']]};return {};}}};
- w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));
+ Object.assign(w,{boundary,systemZone,zones});w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));
  const el=id=>w.document.getElementById(id);assert.equal(el('saved').options[1].textContent,'完了');
  el('ssh_host').value='example-host';await el('test-ssh').onclick();await el('test-db').onclick();await el('preview').onclick();
  assert.equal(el('ssh-status').textContent,'SSH authentication verified');assert.equal(el('table').value,'接続設定');
@@ -53,7 +54,7 @@ test('ローカル分割は接続不要・header設定・中止・結果・言�
  const {window:w}=page();w.scrollTo=()=>{};Object.assign(w,{parseSSH,connectionFields});Object.assign(w,{createTranslator,describeError,canAdvance,periodValid,splitValid});w.setInterval=()=>1;
  const requests=[];let completion={status:'complete',result:{rows:4,files:2,bytes:50,total_seconds:0.1,output:'C:/日本語/result'}};
  w.__TAURI__={core:{invoke:async(name,args)=>{requests.push([name,args]);if(name==='status')return {running:false,received_bytes:50,completion};return {};}}};
- w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));const el=id=>w.document.getElementById(id);
+ Object.assign(w,{boundary,systemZone,zones});w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));const el=id=>w.document.getElementById(id);
  el('operation').value='local';el('operation').onchange();assert.equal(el('local-split').hidden,false);assert.equal(el('split-count').checked,true);
  el('split-input').value='C:/日本語/in.csv';el('split-parent').value='C:/日本語';el('split-limit').value='1';w.eval('refreshButtons()');assert.equal(el('split-execute').disabled,true);
  el('split-header').checked=false;w.eval('refreshButtons()');assert.equal(el('split-count').disabled,true);assert.equal(el('split-execute').disabled,false);
@@ -66,7 +67,7 @@ test('ローカル分割は接続不要・header設定・中止・結果・言�
 test('保存前分割はfolder選択と上書きなしの設定を渡す',async()=>{
  const {window:w}=page();w.scrollTo=()=>{};Object.assign(w,{parseSSH,connectionFields});Object.assign(w,{createTranslator,describeError,canAdvance,periodValid,splitValid});w.setInterval=()=>1;
  const requests=[];w.__TAURI__={core:{invoke:async(name,args)=>{requests.push([name,args]);return name==='choose'?'C:/output':{};}}};
- w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));const el=id=>w.document.getElementById(id);
+ Object.assign(w,{boundary,systemZone,zones});w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));const el=id=>w.document.getElementById(id);
  el('export-split').checked=true;el('export-split').onchange();await el('pick-output').onclick();assert.equal(requests.find(x=>x[0]==='choose')[1].kind,'folder');
  el('export-limit').value='10';el('export-count').checked=false;await el('execute').onclick();const call=requests.find(x=>x[0]==='begin_export');assert.equal(call[1].splitOptions.limit,10);assert.equal(call[1].splitOptions.count_header,false);assert.equal(call[1].overwrite,false);assert.ok(!requests.some(x=>x[0]==='destination'));w.close();
 });
@@ -78,7 +79,7 @@ test('指定行数は安全な整数とheader計数に応じた最小値を要�
 
 test('保存済み分割設定を復元し無効化したらprofileから外す',async()=>{
  const {window:w}=page();w.scrollTo=()=>{};Object.assign(w,{parseSSH,connectionFields});Object.assign(w,{createTranslator,describeError,canAdvance,periodValid,splitValid});w.__TAURI__={core:{invoke:async()=>({})}};
- w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));
+ Object.assign(w,{boundary,systemZone,zones});w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));
  w.eval('fill({output_path:"C:/folder",split_options:{limit:37,header:true,count_header:false,delimiter:",",encoding:"utf8"}})');
  const el=id=>w.document.getElementById(id);assert.equal(el('export-split').checked,true);assert.equal(el('export-limit').value,'37');assert.equal(el('export-count').checked,false);assert.equal(w.eval('profile().split_options.limit'),37);
  el('export-split').checked=false;assert.equal(w.eval('profile().split_options'),undefined);w.close();
@@ -89,7 +90,7 @@ test('共有言語の初回移行で旧GUI設定を保持し、以後は共有�
   const {window:w}=page();w.scrollTo=()=>{};w.localStorage.setItem(STORAGE_KEY,'ja');
   Object.assign(w,{parseSSH,connectionFields,createTranslator,describeError,canAdvance,periodValid,splitValid});
   const calls=[];w.__TAURI__={core:{invoke:async(name,args)=>{calls.push([name,args]);return name==='language_preference'?saved:{};}}};
-  w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));
+  Object.assign(w,{boundary,systemZone,zones});w.eval(source.replace(/^import .*;\r?\n/gm,''));await new Promise(r=>setImmediate(r));
   assert.equal(w.document.getElementById('language').value,saved??'ja');
   assert.equal(calls.some(([name,args])=>name==='language_preference'&&args.value==='ja'),saved===null);w.close();
  }

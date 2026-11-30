@@ -88,5 +88,15 @@ export default {
       "summary": "Could not complete the operation.",
       "action": "Read the details before retrying. The cause has not been identified."
     }
+  },
+  "ODC-CONSENT-001": {
+    "ja": {
+      "summary": "ご利用前の重要事項を確認してください。",
+      "action": "現在の版の重要事項を確認してください。画面が使えない場合は odc consent show を実行してください。"
+    },
+    "en": {
+      "summary": "Review the important information before use.",
+      "action": "Review and acknowledge the current notice. If a window is unavailable, run odc consent show."
+    }
   }
 };

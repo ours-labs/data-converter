@@ -57,3 +57,9 @@ Check access to the settings storage. You can enter connection details manually.
 Could not complete the operation.
 
 Read the details before retrying. The cause has not been identified.
+
+## ODC-CONSENT-001
+
+Review the important information before use.
+
+The current pre-use notice has no valid local acknowledgement. Open the app or installer to review the notice, or use **odc consent show** and the displayed acknowledgement command. An older notice revision needs a new acknowledgement.

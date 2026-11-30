@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 type Result<T, E = String> = std::result::Result<T, E>;
-pub fn folder() -> Result<PathBuf> {
+pub(crate) fn settings_path() -> Result<PathBuf> {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -15,7 +15,11 @@ pub fn folder() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .ok_or("Config directory unavailable")?;
-    let path = root.join("jp.kazuki.pgcsv");
+    Ok(root.join("jp.kazuki.pgcsv"))
+}
+
+pub fn folder() -> Result<PathBuf> {
+    let path = settings_path()?;
     fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -67,6 +71,19 @@ fn write(path: &Path, value: &Value) -> Result<()> {
     temp.persist(path).map_err(|e| e.to_string())?;
     Ok(())
 }
+pub(crate) fn update_record(
+    path: &Path,
+    change: impl FnOnce(&Value) -> Result<Option<Value>>,
+) -> Result<()> {
+    let _lock = lock(&path.with_extension("lock"), true)?;
+    // A corrupted acknowledgement never grants permission; explicit acknowledgement can repair it.
+    let current = read_unlocked(path).unwrap_or_else(|_| json!({}));
+    if let Some(next) = change(&current)? {
+        write(path, &next)?;
+    }
+    Ok(())
+}
+
 pub fn load(path: &Path, name: &str) -> Result<Value> {
     let _lock = lock(&path.with_extension("lock"), true)?;
     let mut p = read_unlocked(path)?[name].clone();
@@ -149,10 +166,113 @@ pub fn remove(path: &Path, name: &str) -> Result<()> {
     let _ = keyring::Entry::new("PG CSV Exporter", &old_id).and_then(|e| e.delete_credential());
     Ok(())
 }
+
+fn account_scope(profile: &Value) -> Result<Value> {
+    let host = profile["ssh_host"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("SSH host required")?;
+    let db = &profile["_database"];
+    let dbhost = db["host"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("DB host required")?;
+    let port = db["port"]
+        .as_u64()
+        .filter(|p| (1..=65535).contains(p))
+        .ok_or("Invalid DB port")?;
+    let kind = profile["db_type"].as_str().unwrap_or("postgres");
+    if !["postgres", "mysql"].contains(&kind) {
+        return Err("Unsupported database type".into());
+    }
+    Ok(json!([
+        host,
+        profile["ssh_port"],
+        profile["auth_mode"],
+        profile["identity_file"],
+        kind,
+        dbhost.to_lowercase(),
+        port
+    ]))
+}
+
+fn account_id(profile: &Value) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let user = profile["_database"]["user"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
+        .ok_or("DB username required")?;
+    Ok(format!(
+        "db-{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&json!([account_scope(profile)?, user]))
+                .map_err(|e| e.to_string())?
+        )
+    ))
+}
+
+/// Separate from export profiles. Passwords use the existing OS credential store only.
+pub fn database_accounts(
+    path: &Path,
+    action: &str,
+    profile: &Value,
+    save_password: bool,
+) -> Result<Value> {
+    let scope = account_scope(profile)?;
+    match action {
+        "list" => {
+            let all = read(path)?;
+            let mut users: Vec<String> = all
+                .as_object()
+                .unwrap()
+                .values()
+                .filter(|p| account_scope(p).ok().as_ref() == Some(&scope))
+                .filter_map(|p| p["_database"]["user"].as_str().map(str::to_owned))
+                .collect();
+            users.sort();
+            users.dedup();
+            Ok(json!(users))
+        }
+        "load" => {
+            let p = load(path, &account_id(profile)?)?;
+            if account_scope(&p)? != scope || p["_database"]["user"] != profile["_database"]["user"]
+            {
+                return Err("Account scope mismatch".into());
+            }
+            Ok(
+                json!({"password":p["_database"]["password"].as_str().unwrap_or(""),"saved_password":p["saved_secrets"]==true}),
+            )
+        }
+        "save" => {
+            let mut clean = json!({});
+            for key in [
+                "ssh_host",
+                "ssh_port",
+                "auth_mode",
+                "identity_file",
+                "db_type",
+            ] {
+                if let Some(v) = profile.get(key) {
+                    clean[key] = v.clone();
+                }
+            }
+            clean["_database"] = json!({"host":profile["_database"]["host"],"port":profile["_database"]["port"],"user":profile["_database"]["user"],"password":profile["_database"]["password"]});
+            save(path, &account_id(profile)?, &clean, save_password, true)?;
+            Ok(json!({}))
+        }
+        "delete" => {
+            remove(path, &account_id(profile)?)?;
+            Ok(json!({}))
+        }
+        _ => Err("Invalid account action".into()),
+    }
+}
 pub fn stored_language() -> Option<String> {
-    folder()
+    settings_path()
         .ok()
-        .and_then(|p| read(&p.join("preferences.json")).ok())
+        .map(|p| p.join("preferences.json"))
+        .filter(|p| p.is_file())
+        .and_then(|p| read(&p).ok())
         .and_then(|v| v["language"].as_str().map(str::to_owned))
         .filter(|v| v == "ja" || v == "en")
 }
@@ -182,6 +302,7 @@ pub fn sanitized_profile(profile: &Value) -> Result<Value, String> {
             "env_file",
             "database_env",
             "database_name",
+            "db_type",
             "schema",
             "table",
             "columns",
@@ -189,6 +310,11 @@ pub fn sanitized_profile(profile: &Value) -> Result<Value, String> {
             "start",
             "end",
             "timezone",
+            "input_timezone",
+            "stored_timezone",
+            "range_start_local",
+            "range_end_local",
+            "remembered_at",
             "timeout_ms",
             "output_path",
             "saved_secrets",
@@ -197,7 +323,8 @@ pub fn sanitized_profile(profile: &Value) -> Result<Value, String> {
     });
     if let Some(database) = profile["_database"].as_object() {
         let mut database = database.clone();
-        database.retain(|key, _| ["host", "port", "dbname", "user"].contains(&key.as_str()));
+        database
+            .retain(|key, _| ["host", "port", "dbname", "user", "tls_ca"].contains(&key.as_str()));
         object.insert("_database".into(), Value::Object(database));
     }
     if let Some(value) = profile.get("split_options") {
@@ -244,5 +371,74 @@ mod tests {
         assert!(lock(&path, false).is_err());
         drop(writer);
         assert!(lock(&path, false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    #[test]
+    fn accounts_are_scoped_and_never_persist_secrets_in_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let p = json!({"ssh_host":"alice@host","db_type":"mysql","_ssh_secret":"ssh-sentinel","_database":{"host":"localhost","port":3306,"user":"reader","password":"db-sentinel"}});
+        database_accounts(&path, "save", &p, false).unwrap();
+        assert_eq!(
+            database_accounts(&path, "list", &p, false).unwrap(),
+            json!(["reader"])
+        );
+        assert_eq!(
+            database_accounts(&path, "load", &p, false).unwrap()["password"],
+            ""
+        );
+        let stored = fs::read_to_string(&path).unwrap();
+        assert!(!stored.contains("sentinel"));
+        assert!(!stored.contains("password"));
+        for (key, value) in [
+            ("ssh_host", json!("bob@host")),
+            ("ssh_port", json!(2222)),
+            ("db_type", json!("postgres")),
+            ("identity_file", json!("other-key")),
+        ] {
+            let mut other = p.clone();
+            other[key] = value;
+            assert_eq!(
+                database_accounts(&path, "list", &other, false).unwrap(),
+                json!([])
+            );
+            assert!(database_accounts(&path, "load", &other, false).is_err());
+        }
+        for (key, value) in [("host", json!("other-host")), ("port", json!(3307))] {
+            let mut other = p.clone();
+            other["_database"][key] = value;
+            assert_eq!(
+                database_accounts(&path, "list", &other, false).unwrap(),
+                json!([])
+            );
+        }
+        database_accounts(&path, "delete", &p, false).unwrap();
+        assert_eq!(
+            database_accounts(&path, "list", &p, false).unwrap(),
+            json!([])
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "writes and removes a synthetic test credential in Windows Credential Manager"]
+    fn windows_account_password_roundtrip_and_opt_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let p = json!({"ssh_host":"odc-test.invalid","db_type":"mysql","_database":{"host":"localhost","port":3306,"user":"synthetic-reader","password":"synthetic-password"}});
+        database_accounts(&path, "save", &p, true).unwrap();
+        let result = database_accounts(&path, "load", &p, false);
+        let cleanup = database_accounts(&path, "save", &p, false);
+        assert_eq!(result.unwrap()["password"], "synthetic-password");
+        cleanup.unwrap();
+        assert_eq!(
+            database_accounts(&path, "load", &p, false).unwrap()["password"],
+            ""
+        );
+        database_accounts(&path, "delete", &p, false).unwrap();
     }
 }

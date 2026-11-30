@@ -1,0 +1,46 @@
+Without warranty. Defects or operating conditions can cause data loss or corruption, incorrect results, information disclosure, or outages.
+Back up important data, start with a small sample, and verify output counts and values.
+Version 1.0. Effective 27 November 2026, 15:00 UTC.
+
+===
+OURS Data Converter — Terms
+Document version 1.0. Effective 27 November 2026 at 15:00 UTC.
+
+1. Scope. These terms cover the installer, portable app and CLI for OURS Data Converter officially distributed by kazuki1729.
+2. Licence. The MIT licence grants rights to use, copy, modify and redistribute the software. These terms preserve those grants. Keep the copyright and permission notices as required by the MIT licence. The package includes separate third-party notices.
+3. Before use. Confirm your permission to read and export the data. Back up important data, start with a small sample and check the output record count and values.
+4. Warranty. The software is provided as is. It comes with no guarantee that it will work correctly, produce complete or accurate results, suit a particular purpose, or be free of defects.
+5. Liability and user rights. The distributor remains responsible for any liability that applicable law does not allow it to exclude, including liability for intentional misconduct or gross negligence where exclusion is prohibited. Users retain the rights and remedies available under applicable law.
+6. Data. See Data handling for connections, local settings, credentials, output and external communication.
+7. Updates and contact. Updates and support have no guaranteed timing or continuity. See Important information for requirements and instructions. The official links are:
+   Repository https://github.com/ours-labs/data-converter
+   Downloads and updates https://github.com/ours-labs/data-converter/releases
+   Questions and bug reports (public Issues) https://github.com/ours-labs/data-converter/issues
+   Leave credentials, sensitive destination details and actual CSV data out of public reports.
+8. Document languages. If the Japanese and English versions of the distributor's Terms, Important information or Data handling differ, use the Japanese text as the reference. The original text of the MIT licence and of each third-party licence applies independently.
+9. Revisions. Material changes may require another acknowledgement of the identified document version. Acknowledgement in the official distribution does not restrict MIT rights already granted.
+
+===
+OURS Data Converter — Important information
+Document version 1.0. Effective 27 November 2026 at 15:00 UTC.
+
+The software is provided without warranty. Defects and operating conditions may cause data loss or corruption, incorrect conversion results, disclosure of information, or interruption of service.
+
+- Back up important data.
+- Start with a small sample and check your permission to use the data.
+- Verify the output location, row count and values. Treat any incomplete output as unfinished.
+
+The Windows package targets Windows 10 or 11 on x64. The desktop app requires Microsoft Edge WebView2 Runtime. An OpenSSH client is required to connect to a database over SSH.
+For supported databases and instructions for installation, updates and removal, see the README included in the portable ZIP. If you use the installer, see the release notes for your version at https://github.com/ours-labs/data-converter/releases once that version is published.
+
+===
+OURS Data Converter — Data handling
+Document version 1.0. Effective 27 November 2026 at 15:00 UTC.
+
+- Database operations communicate with the SSH and database destinations you select. PostgreSQL and MySQL exports read from the selected database. Local CSV splitting reads the chosen input file and saves results to the selected destination.
+- Connection settings, history and language may be written to a per-user location. If you choose to save a password, the Windows app stores the credential in Windows Credential Manager. The per-user acknowledgement record contains the version, document digest, language and acknowledgement time in UTC. The application keeps that record locally.
+- CSV output is unencrypted. Temporary .part files and incomplete split folders may remain after interruption. Redirecting CLI output may also save its contents.
+- An update check or download contacts GitHub Releases. Opening help uses your browser and can visit GitHub. Other network components may have their own data practices.
+- The Windows app uses Microsoft Edge WebView2. See Microsoft’s policy and your Windows settings for how WebView2 diagnostic data is handled.
+https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy
+- If you uninstall without selecting application data removal, per-user settings and the acknowledgement remain. Deleting the portable folder leaves those items in their separate location. When you delete a saved connection profile, the app attempts to remove its associated credential. To check or remove saved credentials, look for the corresponding entries in Windows Credential Manager. Manage exported CSV files at the output location you selected.

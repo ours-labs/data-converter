@@ -1,4 +1,4 @@
-use crate::{Result, settings};
+use crate::{Result, consent, settings};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -79,7 +79,7 @@ fn translated_in(text: &str, japanese: bool) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-const HELP: &str = "OURS Data Converter\n\nodc -p [NAME] [-o PATH] [--estimate] [--split-rows N | --no-split]\nodc -d [ssh] TARGET [--non-interactive]\nodc -a [ssh] TARGET [--database NAME]\nodc split INPUT [-o FOLDER] [--split-rows N]\nodc update [--check | --yes | -y]\nodc gui\n\n-h, --help       Help / ヘルプ\n-v, --version    Version / バージョン\n-p, --profile    List profiles, or export NAME / 登録名一覧・指定実行\n-d, --discover   SSH check and PostgreSQL discovery / 接続確認・探索\n-a, --add        Register connection / 接続設定登録\n-o, --output     Destination (default: current directory) / 保存先（既定:現在地）\n--estimate      Read-only estimate / 見積のみ\n--split-rows N  Split by row limit (default 100000) / 分割行数\n--no-split      Disable splitting / 分割なし\n--count-header | --exclude-header-count\n--header | --no-header (local CSV only)\n--encoding utf8|cp932 (local CSV, default utf8)\n--delimiter comma|tab|semicolon (local CSV, default comma)\n--overwrite     Explicit file overwrite only / 明示ファイル上書き\n--non-interactive  Never prompt / 対話なし\n--lang en|ja     Display language / 表示言語\n\nCSV defaults: header present; header counted. Commands do not edit saved export settings.\nCSV既定: ヘッダーあり・行数に含む。実行時の指定は登録設定を変更しません。\nExamples: odc -p sensors --estimate\n          odc -p sensors --split-rows 100000 -o C:\\Exports\n";
+const HELP: &str = "OURS Data Converter\n\nodc -p [NAME] [-o PATH] [--estimate] [--split-rows N | --no-split]\nodc -d [ssh] TARGET [--non-interactive]\nodc -a [ssh] TARGET [--database NAME]\nodc split INPUT [-o FOLDER] [--split-rows N]\nodc update [--check | --yes | -y]\nodc consent show|status|accept [VERSION] [--lang en|ja]\nodc gui\n\n-h, --help       Help / ヘルプ\n-v, --version    Version / バージョン\n-p, --profile    List profiles, or export NAME / 登録名一覧・指定実行\n-d, --discover   SSH check and database discovery / 接続確認・探索\n-a, --add        Register connection / 接続設定登録\n-o, --output     Destination (default: current directory) / 保存先（既定:現在地）\n--db-type postgres|mysql  Database type for discovery/registration / 探索・登録するDB種類\n--tls-ca PATH   MySQL CA certificate on this PC / MySQLのCA証明書\n--estimate      Read-only estimate / 見積のみ\n--split-rows N  Split by row limit (default 100000) / 分割行数\n--no-split      Disable splitting / 分割なし\n--count-header | --exclude-header-count\n--header | --no-header (local CSV only)\n--encoding utf8|cp932 (local CSV, default utf8)\n--delimiter comma|tab|semicolon (local CSV, default comma)\n--overwrite     Explicit file overwrite only / 明示ファイル上書き\n--non-interactive  Never prompt / 対話なし\n--lang en|ja     Display language / 表示言語\n\nCSV defaults: header present; header counted. Commands do not edit saved export settings.\nCSV既定: ヘッダーあり・行数に含む。実行時の指定は登録設定を変更しません。\nExamples: odc -p sensors --estimate\n          odc -p sensors --split-rows 100000 -o C:\\Exports\n";
 
 #[derive(Debug, Default)]
 struct Args {
@@ -104,6 +104,8 @@ fn parse(input: &[String]) -> Result<Args> {
                 "--split-rows",
                 "--lang",
                 "--database",
+                "--db-type",
+                "--tls-ca",
                 "--encoding",
                 "--delimiter",
             ]
@@ -124,7 +126,7 @@ fn parse(input: &[String]) -> Result<Args> {
     let mut i = 0;
     if let Some(first) = args
         .first()
-        .filter(|s| matches!(s.as_str(), "split" | "update" | "gui"))
+        .filter(|s| matches!(s.as_str(), "split" | "update" | "gui" | "consent"))
     {
         a.command = first.clone();
         i = 1;
@@ -152,7 +154,14 @@ fn parse(input: &[String]) -> Result<Args> {
         }
         let required = matches!(
             key.as_str(),
-            "--output" | "--split-rows" | "--lang" | "--database" | "--encoding" | "--delimiter"
+            "--output"
+                | "--split-rows"
+                | "--lang"
+                | "--database"
+                | "--db-type"
+                | "--tls-ca"
+                | "--encoding"
+                | "--delimiter"
         );
         if !required
             && !matches!(
@@ -207,6 +216,11 @@ fn parse(input: &[String]) -> Result<Args> {
     {
         return Err("Language must be en or ja".into());
     }
+    if a.value("--db-type")
+        .is_some_and(|v| !["postgres", "mysql"].contains(&v))
+    {
+        return Err("ODC-CONFIG-001: Unsupported database type".into());
+    }
     let modes = ["--profile", "--discover", "--add"]
         .iter()
         .filter(|s| a.has(s))
@@ -234,6 +248,8 @@ fn parse(input: &[String]) -> Result<Args> {
             "--discover",
             "--add",
             "--database",
+            "--db-type",
+            "--tls-ca",
             "--non-interactive",
             "--lang",
             "--help",
@@ -343,7 +359,10 @@ fn split_options(a: &Args, saved: Option<&Value>, local: bool) -> Result<Value> 
         json!({"limit":100000,"header":true,"count_header":true,"delimiter":",","encoding":"utf8"}),
     );
     if let Some(n) = a.value("--split-rows") {
-        v["limit"] = json!(n.parse::<u64>().map_err(|_| "Invalid row limit")?)
+        v["limit"] = json!(
+            n.parse::<u64>()
+                .map_err(|_| "ODC-CONFIG-001: Invalid row limit")?
+        )
     }
     if a.has("--count-header") {
         v["count_header"] = json!(true)
@@ -366,11 +385,11 @@ fn split_options(a: &Args, saved: Option<&Value>, local: bool) -> Result<Value> 
                 "comma" => ",",
                 "tab" => "\t",
                 "semicolon" => ";",
-                _ => return Err("Invalid delimiter".into()),
+                _ => return Err("ODC-CONFIG-001: Invalid delimiter".into()),
             })
         }
     }
-    crate::split::Options::from_value(&v)?;
+    crate::split::Options::from_value(&v).map_err(|error| format!("ODC-CONFIG-001: {error}"))?;
     Ok(v)
 }
 fn prepare(p: &mut Value, interactive: bool) -> Result<tempfile::NamedTempFile> {
@@ -402,7 +421,7 @@ fn query(p: &mut Value, action: &str, interactive: bool) -> Result<Value> {
 }
 fn db_credentials(p: &mut Value, interactive: bool) -> Result<()> {
     if p["_database"].is_object() && p["_database"]["password"].as_str().unwrap_or("").is_empty() {
-        p["_database"]["password"] = json!(secret("PostgreSQL password", interactive)?)
+        p["_database"]["password"] = json!(secret("Database password", interactive)?)
     }
     Ok(())
 }
@@ -425,16 +444,23 @@ fn target(a: &Args, key: &str) -> Result<String> {
 fn connection(a: &Args, add: bool) -> Result<()> {
     let host = target(a, if add { "--add" } else { "--discover" })?;
     let all = settings::read(&profiles_path()?)?;
-    let matching = all
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(_, p)| p["ssh_host"].as_str() == Some(&host));
+    let matching = all.as_object().unwrap().iter().find(|(_, p)| {
+        p["ssh_host"].as_str() == Some(&host)
+            && a.value("--db-type")
+                .is_none_or(|kind| p["db_type"].as_str().unwrap_or("postgres") == kind)
+    });
     let mut p = if let Some((name, _)) = matching {
         settings::load(&profiles_path()?, name)?
     } else {
         json!({"ssh_host":host})
     };
+    if let Some(kind) = a.value("--db-type") {
+        p["db_type"] = json!(kind);
+    }
+    let mysql = p["db_type"].as_str() == Some("mysql");
+    if a.has("--tls-ca") && !mysql {
+        return Err("ODC-CONFIG-001: --tls-ca requires MySQL".into());
+    }
     if matching.is_none() && a.interactive() {
         let auth = prompt(
             "SSH authentication: existing, password, key",
@@ -461,15 +487,30 @@ fn connection(a: &Args, add: bool) -> Result<()> {
     };
     for (label, probe) in [
         (
-            "PostgreSQL service",
+            if mysql {
+                "MySQL service"
+            } else {
+                "PostgreSQL service"
+            },
             "cat >/dev/null; if command -v systemctl >/dev/null 2>&1; then if systemctl list-unit-files --no-pager --no-legend 'postgresql*' 2>/dev/null | grep -q postgresql; then printf '{\"state\":\"candidate found\"}'; else printf '{\"state\":\"unverified\"}'; fi; else printf '{\"state\":\"unavailable\"}'; fi",
         ),
         (
-            "PostgreSQL container",
+            if mysql {
+                "MySQL container"
+            } else {
+                "PostgreSQL container"
+            },
             "cat >/dev/null; if command -v docker >/dev/null 2>&1; then if docker ps --format '{{.Image}}' 2>/dev/null | grep -qi postgres; then printf '{\"state\":\"candidate found\"}'; else printf '{\"state\":\"unverified\"}'; fi; else printf '{\"state\":\"unavailable\"}'; fi",
         ),
     ] {
         let mut command = crate::ssh_base(&p)?;
+        let probe = if mysql {
+            probe
+                .replace("postgresql", "mysql")
+                .replace("postgres", "mysql")
+        } else {
+            probe.to_owned()
+        };
         command.arg(&host).arg(probe);
         match crate::query_command(&json!({}), command) {
             Ok(value) => println!("{label}: {value}"),
@@ -497,13 +538,29 @@ fn connection(a: &Args, add: bool) -> Result<()> {
         }
         let initial = match a.value("--database") {
             Some(db) => db.to_owned(),
-            None => prompt("Initial database", "postgres", true)?,
+            None => prompt(
+                "Initial database (optional for MySQL)",
+                if mysql { "" } else { "postgres" },
+                true,
+            )?,
         };
-        p["_database"] = json!({"host":prompt("DB host","127.0.0.1",true)?,"port":prompt("DB port","5432",true)?.parse::<u16>()?,"dbname":initial,"user":prompt("DB user","",true)?});
+        p["_database"] = json!({"host":prompt("DB host","127.0.0.1",true)?,"port":prompt("DB port",if mysql {"3306"} else {"5432"},true)?.parse::<u16>()?,"dbname":initial,"user":prompt("DB user","",true)?});
         p.as_object_mut().unwrap().remove("env_file");
+        p.as_object_mut().unwrap().remove("database_name");
     }
     if let Some(db) = a.value("--database") {
         p["database_name"] = json!(db)
+    }
+    if mysql {
+        if let Some(ca) = a.value("--tls-ca") {
+            p["_database"]["tls_ca"] = json!(ca);
+        } else if a.interactive() && p["_database"]["tls_ca"].as_str().is_none() {
+            p["_database"]["tls_ca"] = json!(prompt(
+                "TLS CA file on this PC (empty for system trust)",
+                "",
+                true
+            )?);
+        }
     }
     db_credentials(&mut p, a.interactive())?;
     let names = query(&mut p, "databases", a.interactive())?;
@@ -513,7 +570,8 @@ fn connection(a: &Args, add: bool) -> Result<()> {
             "Database",
             p["database_name"]
                 .as_str()
-                .or(names["current"].as_str())
+                .or(names["current"].as_str().filter(|v| !v.is_empty()))
+                .or(names["names"][0].as_str())
                 .unwrap_or(""),
             a.interactive(),
         )?;
@@ -565,6 +623,74 @@ fn connection(a: &Args, add: bool) -> Result<()> {
     }
     Ok(())
 }
+const REGISTER_USER_PATH: &str = r#"$ErrorActionPreference='Stop'
+$dir=$env:ODC_INSTALL_DIR
+$marker=Join-Path $dir '.path-added'
+$action=$env:ODC_PATH_ACTION
+
+function Read-Path($key) {
+  $present=$key.GetValueNames() -icontains 'Path'
+  if(!$present){return @{present=$false;raw='';kind=[Microsoft.Win32.RegistryValueKind]::ExpandString}}
+  $kind=$key.GetValueKind('Path')
+  if($kind -notin 'String','ExpandString'){throw 'Unexpected user PATH registry type'}
+  $raw=$key.GetValue('Path','',[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  return @{present=$true;raw=$raw;kind=$kind}
+}
+function Write-Path($key,$previous,[string]$value,[bool]$remove) {
+  $actual=Read-Path $key
+  if($actual.present -ne $previous.present -or $actual.kind -ne $previous.kind -or $actual.raw -cne $previous.raw){
+    throw 'User PATH changed during registration'
+  }
+  if($remove){$key.DeleteValue('Path')}
+  else{$key.SetValue('Path',$value,$previous.kind)}
+}
+function Entry-Matches([string]$entry,$kind) {
+  if($kind -eq 'ExpandString'){$entry=[Environment]::ExpandEnvironmentVariables($entry)}
+  return $entry.TrimEnd('\') -ieq $dir.TrimEnd('\')
+}
+if($action -eq 'remove' -and !(Test-Path -LiteralPath $marker)){return}
+$key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true)
+if(!$key){
+  if($action -eq 'remove'){return}
+  $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
+}
+try{
+  $before=Read-Path $key
+  $entries=$before.raw.Split(';')
+  if($action -eq 'add'){
+    if($entries | Where-Object {Entry-Matches $_ $before.kind}){return}
+    if($before.kind -eq 'ExpandString' -and [Environment]::ExpandEnvironmentVariables($dir) -cne $dir){
+      throw 'Install directory would expand in user PATH'
+    }
+    $new=if($before.raw.Length){$before.raw+';'+$dir}else{$dir}
+    $originalMarker=if(Test-Path -LiteralPath $marker){[IO.File]::ReadAllText($marker)}else{$null}
+    $ownership=if($before.present){'raw-v1-existing'}else{'raw-v1-created'}
+    [IO.File]::WriteAllText($marker,$ownership)
+    try{Write-Path $key $before $new $false}
+    catch {
+      if($null -eq $originalMarker){[IO.File]::Delete($marker)}
+      else{[IO.File]::WriteAllText($marker,$originalMarker)}
+      throw
+    }
+  } else {
+    $ownership=[IO.File]::ReadAllText($marker)
+    if($ownership -notin 'owned','raw-v1-existing','raw-v1-created'){throw 'Unknown PATH ownership marker'}
+    $ownedIndices=@(for($i=0;$i -lt $entries.Length;$i++){
+      if($ownership -eq 'owned'){
+        if(Entry-Matches $entries[$i] $before.kind){$i}
+      } elseif($entries[$i] -ieq $dir){$i}
+    })
+    if($ownedIndices.Count -gt 1){throw 'User PATH contains multiple matching entries'}
+    if($ownedIndices.Count -eq 1){
+      $remaining=@(for($i=0;$i -lt $entries.Length;$i++){if($i -ne $ownedIndices[0]){$entries[$i]}})
+      $remove=$ownership -eq 'raw-v1-created' -and $remaining.Length -eq 0
+      Write-Path $key $before ($remaining -join ';') $remove
+    }
+    [IO.File]::Delete($marker)
+  }
+} finally {$key.Dispose()}
+"#;
+
 fn register_path(args: &[String]) -> Result<()> {
     if !cfg!(windows) || args.len() != 1 || !["add", "remove"].contains(&args[0].as_str()) {
         return Err("Invalid PATH operation".into());
@@ -574,28 +700,17 @@ fn register_path(args: &[String]) -> Result<()> {
     if dir.to_string_lossy().contains(';') {
         return Err("Install path contains semicolon".into());
     }
-    let script = r#"$ErrorActionPreference='Stop'
-$d=$env:ODC_INSTALL_DIR
-$m=Join-Path $d '.path-added'
-$p=[Environment]::GetEnvironmentVariable('Path','User')
-$items=@($p -split ';' | Where-Object { $_ -ne '' })
-if($env:ODC_PATH_ACTION -eq 'add') {
-  if(-not ($items | Where-Object { $_.TrimEnd('\') -ieq $d.TrimEnd('\') })) {
-    [IO.File]::WriteAllText($m,'owned')
-    [Environment]::SetEnvironmentVariable('Path',(($items + $d) -join ';'),'User')
-  }
-} elseif(Test-Path -LiteralPath $m) {
-  $items=@($items | Where-Object { $_.TrimEnd('\') -ine $d.TrimEnd('\') })
-  [Environment]::SetEnvironmentVariable('Path',($items -join ';'),'User')
-  Remove-Item -LiteralPath $m
-}
-"#;
     let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot unavailable")?)
         .join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let mut cmd = std::process::Command::new(shell);
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .env("ODC_INSTALL_DIR", dir)
-        .env("ODC_PATH_ACTION", &args[0]);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        REGISTER_USER_PATH,
+    ])
+    .env("ODC_INSTALL_DIR", dir)
+    .env("ODC_PATH_ACTION", &args[0]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -606,12 +721,90 @@ if($env:ODC_PATH_ACTION -eq 'add') {
     }
     Ok(())
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_path_round_trips_raw_values_and_respects_ownership() {
+    let directory = tempfile::tempdir().unwrap();
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let script = include_str!("../tests/windows-path-registration.ps1")
+        .replace("@ODC_PATH_SCRIPT@", REGISTER_USER_PATH);
+    let result = std::process::Command::new(shell)
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .env("ODC_INSTALL_DIR", directory.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+fn preuse(args: &Args, language: &str) -> Result<()> {
+    if args
+        .options
+        .keys()
+        .any(|key| !matches!(key.as_str(), "--lang" | "--non-interactive"))
+    {
+        return Err("ODC-CONFIG-001: Invalid consent option".into());
+    }
+    match args.positional.as_slice() {
+        [op] if op == "show" => {
+            println!(
+                "{}\n{}\nVersion: {}\nSHA-256: {}\nAccept: odc consent accept {} --lang {}",
+                consent::notice(language).trim_end(),
+                include_str!("../LICENSE").trim_end(),
+                consent::VERSION,
+                consent::document_sha256(),
+                consent::VERSION,
+                language
+            );
+            Ok(())
+        }
+        [op] if op == "status" => {
+            consent::require()?;
+            println!(
+                "{} {}",
+                message("Acknowledged", "確認済み"),
+                consent::VERSION
+            );
+            Ok(())
+        }
+        [op, version] if op == "accept" => {
+            consent::accept(version, language)?;
+            println!(
+                "{} {}",
+                message("Acknowledged", "確認済み"),
+                consent::VERSION
+            );
+            Ok(())
+        }
+        _ => Err("ODC-CONFIG-001: Usage: odc consent show|status|accept VERSION".into()),
+    }
+}
+
 pub fn run() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if raw
+        .first()
+        .is_some_and(|command| command == "__preuse_reader")
+    {
+        return crate::preuse_reader::run(&raw[1..]);
+    }
+    if raw.as_slice() == ["__consent_status"] {
+        return consent::require();
+    }
     if raw.first().is_some_and(|s| s == "__install_verified") {
+        consent::require()?;
         return crate::update::install(&raw[1..]);
     }
     if raw.first().is_some_and(|s| s == "__path") {
+        if raw.get(1).is_some_and(|action| action == "add") {
+            consent::require()?;
+        }
         return register_path(&raw[1..]);
     }
     // Set language before parsing so invalid arguments also respect the preference.
@@ -636,7 +829,7 @@ pub fn run() -> Result<()> {
     JAPANESE.store(lang == "ja", std::sync::atomic::Ordering::Relaxed);
     if raw.is_empty() {
         println!(
-            "OURS Data Converter\nodc -h  Help\nodc -p  Profiles\nodc -d TARGET  Discover\nodc -a TARGET  Register\nodc split INPUT\nodc update [--check | -y]\nodc gui"
+            "OURS Data Converter\nodc -h  Help\nodc -p  Profiles\nodc -d TARGET  Discover\nodc -a TARGET  Register\nodc split INPUT\nodc update [--check | -y]\nodc consent show\nodc gui"
         );
         return Ok(());
     }
@@ -656,6 +849,12 @@ pub fn run() -> Result<()> {
         println!("OURS Data Converter {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if a.command == "consent" {
+        return preuse(&a, &lang);
+    }
+    if a.command != "gui" {
+        consent::require()?;
+    }
     if a.command == "update" {
         if !a.positional.is_empty() {
             return Err("Unexpected argument".into());
@@ -667,8 +866,16 @@ pub fn run() -> Result<()> {
         if !a.positional.is_empty() {
             return Err("Unexpected argument".into());
         }
-        std::process::Command::new(std::env::current_exe()?.with_file_name("pgcsv-desktop.exe"))
-            .spawn()?;
+        let executable = std::env::current_exe()?;
+        let gui = executable.with_file_name("ODC-GUI.exe");
+        let gui = match std::fs::symlink_metadata(&gui) {
+            Ok(_) => gui,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                executable.with_file_name("pgcsv-desktop.exe")
+            }
+            Err(error) => return Err(error.into()),
+        };
+        std::process::Command::new(gui).spawn()?;
         return Ok(());
     }
     if a.has("--discover") || a.has("--add") {
@@ -774,6 +981,19 @@ mod tests {
     use super::*;
     fn args(s: &[&str]) -> Result<Args> {
         parse(&s.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+    #[test]
+    fn mysql_options_are_scoped_and_validated() {
+        let args = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            parse(&args("-d ssh user@host --db-type=mysql --tls-ca ca.pem"))
+                .unwrap()
+                .value("--db-type"),
+            Some("mysql")
+        );
+        assert!(parse(&args("-a host --db-type mariadb")).is_err());
+        assert!(parse(&args("-p saved --db-type mysql")).is_err());
+        assert!(parse(&args("-d host --tls-ca")).is_err());
     }
     #[test]
     fn command_contract() {

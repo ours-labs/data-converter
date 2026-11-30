@@ -10,7 +10,7 @@ use std::{
     },
 };
 use tauri::{Manager, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 #[derive(Default)]
 struct Session {
@@ -49,9 +49,9 @@ impl Scan {
 fn prepare(mut profile: Value, prompt: &std::path::Path) -> Result<Value, String> {
     let helper = std::env::current_exe()
         .map_err(|e| e.to_string())?
-        .with_file_name("pgcsv.exe");
+        .with_file_name("odc.exe");
     if !helper.is_file() {
-        return Err("同じフォルダーにpgcsv.exeが必要です。".into());
+        return Err("同じフォルダーにodc.exeが必要です。".into());
     }
     profile["_askpass"] = json!(helper);
     profile["_host_prompt_path"] = json!(prompt);
@@ -82,7 +82,17 @@ fn open_error_help(code: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn inspect(app: tauri::AppHandle, profile: Value, action: String) -> Result<Value, String> {
-    if !["connect", "ssh", "databases", "list", "preview", "estimate"].contains(&action.as_str()) {
+    if ![
+        "connect",
+        "ssh",
+        "servers",
+        "databases",
+        "list",
+        "preview",
+        "estimate",
+    ]
+    .contains(&action.as_str())
+    {
         return Err("invalid action".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
@@ -112,7 +122,7 @@ fn inspect_prepared(
         return Ok(json!({"host_confirmation":prompt}));
     }
     let mut result = answer.map_err(|e| e.to_string())?;
-    if action == "connect" && result["connected"] == true {
+    if should_remember_connection(action, &result, prepared) {
         let saved = (|| {
             let _guard = history::LOCK.lock().map_err(|_| "History lock failed")?;
             let path = history_path.ok_or("History folder unavailable")?;
@@ -123,6 +133,25 @@ fn inspect_prepared(
         }
     }
     Ok(result)
+}
+
+fn should_remember_connection(action: &str, result: &Value, profile: &Value) -> bool {
+    action == "connect" && result["connected"] == true && profile["_remember_connection"] == true
+}
+
+#[tauri::command]
+fn database_accounts(
+    app: tauri::AppHandle,
+    action: String,
+    profile: Value,
+    save_password: bool,
+) -> Result<Value, String> {
+    pgcsv::settings::database_accounts(
+        &store_path(&app)?.with_file_name("database-accounts.json"),
+        &action,
+        &profile,
+        save_password,
+    )
 }
 
 #[tauri::command]
@@ -137,6 +166,25 @@ fn connection_history(
         &action,
         &value,
     )
+}
+
+#[tauri::command]
+async fn confirm(window: tauri::WebviewWindow, message: String) -> Result<bool, String> {
+    if window.label() != "main" {
+        return Err("Confirmation is available only in the main window".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        window
+            .app_handle()
+            .dialog()
+            .message(message)
+            .title("OURS Data Converter")
+            .parent(&window)
+            .buttons(MessageDialogButtons::OkCancel)
+            .blocking_show()
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -264,14 +312,10 @@ fn open_output(state: State<Session>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-fn begin_export(
+fn begin_job(
     app: tauri::AppHandle,
-    state: State<Session>,
-    profile: Value,
-    output: String,
-    overwrite: bool,
-    split_options: Option<Value>,
+    state: &Session,
+    job: impl FnOnce(Arc<AtomicBool>, Arc<AtomicU64>) -> Result<Value, String> + Send + 'static,
 ) -> Result<(), String> {
     let mut active = state.cancel.lock().map_err(|_| "state lock")?;
     if active.is_some() {
@@ -284,21 +328,7 @@ fn begin_export(
     *state.result.lock().map_err(|_| "state lock")? = None;
     drop(active);
     tauri::async_runtime::spawn_blocking(move || {
-        let result = (|| {
-            let temp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-            let mut profile = prepare(profile, temp.path())?;
-            if let Some(options) = split_options {
-                profile["_split"] = options;
-            }
-            pgcsv::export_progress(
-                &profile,
-                std::path::Path::new(&output),
-                overwrite,
-                flag,
-                received,
-            )
-            .map_err(|e| e.to_string())
-        })();
+        let result = job(flag, received);
         let state = app.state::<Session>();
         *state.result.lock().unwrap() = Some(match result {
             Ok(value) => json!({"status":"complete","result":value}),
@@ -307,6 +337,31 @@ fn begin_export(
         *state.cancel.lock().unwrap() = None;
     });
     Ok(())
+}
+#[tauri::command]
+fn begin_export(
+    app: tauri::AppHandle,
+    state: State<Session>,
+    profile: Value,
+    output: String,
+    overwrite: bool,
+    split_options: Option<Value>,
+) -> Result<(), String> {
+    begin_job(app, &state, move |flag, received| {
+        let temp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        let mut profile = prepare(profile, temp.path())?;
+        if let Some(options) = split_options {
+            profile["_split"] = options;
+        }
+        pgcsv::export_progress(
+            &profile,
+            std::path::Path::new(&output),
+            overwrite,
+            flag,
+            received,
+        )
+        .map_err(|e| e.to_string())
+    })
 }
 #[tauri::command]
 fn csv_metadata(input: String) -> Result<Value, String> {
@@ -357,32 +412,16 @@ fn begin_split(
     options: Value,
 ) -> Result<(), String> {
     let options = pgcsv::split::Options::from_value(&options).map_err(|e| e.to_string())?;
-    let mut active = state.cancel.lock().map_err(|_| "state lock")?;
-    if active.is_some() {
-        return Err("実行中です。".into());
-    }
-    let flag = Arc::new(AtomicBool::new(false));
-    *active = Some(flag.clone());
-    state.received.store(0, Ordering::Relaxed);
-    let received = state.received.clone();
-    *state.result.lock().map_err(|_| "state lock")? = None;
-    drop(active);
-    tauri::async_runtime::spawn_blocking(move || {
-        let result = pgcsv::split::split_file(
+    begin_job(app, &state, move |flag, received| {
+        pgcsv::split::split_file(
             std::path::Path::new(&input),
             std::path::Path::new(&output),
             options,
             &flag,
             &received,
-        );
-        let state = app.state::<Session>();
-        *state.result.lock().unwrap() = Some(match result {
-            Ok(value) => json!({"status":"complete","result":value}),
-            Err(e) => json!({"status":"failed","error":e.to_string()}),
-        });
-        *state.cancel.lock().unwrap() = None;
-    });
-    Ok(())
+        )
+        .map_err(|e| e.to_string())
+    })
 }
 #[tauri::command]
 fn status(state: State<Session>) -> Value {
@@ -395,7 +434,16 @@ fn cancel(state: State<Session>) {
     }
 }
 
+#[cfg(windows)]
+mod preuse;
+
 fn main() {
+    #[cfg(windows)]
+    if !preuse::ensure_current() {
+        return;
+    }
+    #[cfg(not(windows))]
+    pgcsv::consent::require().expect("Review the notice with odc consent show");
     let _runtime_guard =
         pgcsv::settings::runtime_lock(false).expect("Update in progress; retry after it finishes");
     tauri::Builder::default()
@@ -412,7 +460,9 @@ fn main() {
             inspect,
             open_error_help,
             connection_history,
+            database_accounts,
             choose,
+            confirm,
             import_profile,
             profiles,
             language_preference,
@@ -436,6 +486,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_history_requires_explicit_opt_in_and_success() {
+        let success = json!({"connected":true});
+        let failed = json!({"connected":false});
+        assert!(!should_remember_connection("connect", &success, &json!({})));
+        assert!(!should_remember_connection(
+            "connect",
+            &success,
+            &json!({"_remember_connection":false})
+        ));
+        assert!(!should_remember_connection(
+            "connect",
+            &failed,
+            &json!({"_remember_connection":true})
+        ));
+        assert!(!should_remember_connection(
+            "list",
+            &success,
+            &json!({"_remember_connection":true})
+        ));
+        assert!(should_remember_connection(
+            "connect",
+            &success,
+            &json!({"_remember_connection":true})
+        ));
+    }
     #[test]
     fn scan_ids_reject_late_start_and_preserve_newer_work() {
         let mut scan = Scan::default();
@@ -461,6 +537,7 @@ mod tests {
         let prompt = d.path().join("prompt");
         fs::write(&prompt, "").unwrap();
         let hist = d.path().join("history.json");
+        p["_remember_connection"] = json!(true);
         p["action"] = json!("connect");
         let result = inspect_prepared(&p, &prompt, Some(&hist), "connect").unwrap();
         assert_eq!(result["connected"], true);
@@ -504,7 +581,7 @@ mod tests {
         let full = d.path().join("full.csv");
         let unsplit = pgcsv::export(&p, &full, false, Arc::new(AtomicBool::new(false))).unwrap();
         assert!(unsplit["rows"].as_u64().unwrap() > 0);
-        let options=pgcsv::split::Options::from_value(&json!({"limit":100000,"header":true,"count_header":true,"encoding":"auto","delimiter":","})).unwrap();
+        let options=pgcsv::split::Options::from_value(&json!({"limit":1000,"header":true,"count_header":true,"encoding":"auto","delimiter":","})).unwrap();
         let split = pgcsv::split::split_file(
             &full,
             d.path(),
@@ -514,11 +591,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(split["rows"], unsplit["rows"]);
-        p["_split"] = json!({"limit":100000,"header":true,"count_header":true,"encoding":"utf8","delimiter":","});
+        p["_split"] = json!({"limit":1000,"header":true,"count_header":true,"encoding":"utf8","delimiter":","});
         let stream = pgcsv::export(&p, d.path(), false, Arc::new(AtomicBool::new(false))).unwrap();
         assert_eq!(stream["rows"], unsplit["rows"]);
         assert_eq!(stream["files"], split["files"]);
-        // Independent parser verifies headers and every field in order against the unsplit output.
+        // Local splitting preserves order. Separate SELECTs have no ORDER BY contract.
         let mut full_reader = csv_records(&full);
         let header = full_reader.headers().unwrap().clone();
         let expected = full_reader
@@ -538,10 +615,30 @@ mod tests {
                 assert_eq!(reader.headers().unwrap(), &header);
                 rows.extend(reader.records().map(|r| r.unwrap()));
             }
-            assert_eq!(rows, expected);
+            if output == &split {
+                assert!(
+                    rows == expected,
+                    "local split changed record order or fields"
+                );
+            } else {
+                let mut actual: Vec<Vec<String>> = rows
+                    .iter()
+                    .map(|r| r.iter().map(String::from).collect())
+                    .collect();
+                let mut expected: Vec<Vec<String>> = expected
+                    .iter()
+                    .map(|r| r.iter().map(String::from).collect())
+                    .collect();
+                actual.sort();
+                expected.sort();
+                assert!(
+                    actual == expected,
+                    "stream split changed records or duplicate counts"
+                );
+            }
         }
         println!(
-            "real integration: rows={}, files={}, SSH/history/environment/preview/unsplit/local split/stream split/full ordered field comparison passed",
+            "real integration: rows={}, files={}, SSH/history/environment/preview/unsplit/local split ordered comparison/stream split multiset comparison passed",
             unsplit["rows"], stream["files"]
         );
     }

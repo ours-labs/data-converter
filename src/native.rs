@@ -1,12 +1,11 @@
 //! PostgreSQL COPY over an SSH stdio channel. No remote interpreter or listener.
-use crate::{Result, split};
+use crate::{DatabaseCsv, ReceivedCsv, Result, database_error as failure, database_operation};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     future::Future,
-    io::{BufWriter, Read, Write},
+    io::Read,
     path::Path,
     pin::Pin,
     process::Stdio,
@@ -27,9 +26,6 @@ use tokio_postgres::{
     config::{Host, SslMode},
 };
 
-fn failure(code: &str, detail: &str) -> Box<dyn std::error::Error> {
-    format!("{code}: {detail}").into()
-}
 fn db_error(e: tokio_postgres::Error) -> Box<dyn std::error::Error> {
     let code = e.code().map(|c| c.code()).unwrap_or("unavailable");
     failure(
@@ -275,13 +271,6 @@ impl AsyncWrite for Channel {
         Pin::new(&mut self.input).poll_shutdown(cx)
     }
 }
-async fn controlled<T>(
-    future: impl Future<Output = Result<T>>,
-    cancel: &AtomicBool,
-    limit: Duration,
-) -> Result<T> {
-    tokio::select! {result=tokio::time::timeout(limit,future)=>result.map_err(|_|failure("ODC-TIMEOUT-001","Operation timed out"))?, _=async{loop{if cancel.load(Ordering::Relaxed){break}tokio::time::sleep(Duration::from_millis(50)).await;}}=>Err(failure("ODC-CANCEL-001","Cancelled"))}
-}
 struct Session {
     rt: Runtime,
     client: Client,
@@ -314,7 +303,7 @@ impl Session {
             .enable_all()
             .build()?;
         let limit = Duration::from_millis(ms);
-        let (client, child, driver) = rt.block_on(controlled(
+        let (client, child, driver) = rt.block_on(database_operation(
             async {
                 let mut config = configuration(p).await?;
                 let (host, port) = endpoint(&mut config)?;
@@ -384,7 +373,8 @@ impl Session {
         Ok(session)
     }
     fn wait<T>(&self, f: impl Future<Output = Result<T>>) -> Result<T> {
-        self.rt.block_on(controlled(f, &self.cancel, self.limit))
+        self.rt
+            .block_on(database_operation(f, &self.cancel, self.limit))
     }
     fn rows(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
         self.wait(async {
@@ -442,9 +432,7 @@ struct CopyReader<'a> {
     stream: Pin<Box<CopyOutStream>>,
     chunk: Bytes,
     offset: usize,
-    hash: Sha256,
-    size: u64,
-    received: &'a AtomicU64,
+    received: ReceivedCsv<'a>,
 }
 impl Read for CopyReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -471,9 +459,7 @@ impl Read for CopyReader<'_> {
         let n = buf.len().min(self.chunk.len() - self.offset);
         buf[..n].copy_from_slice(&self.chunk[self.offset..self.offset + n]);
         self.offset += n;
-        self.hash.update(&buf[..n]);
-        self.size += n as u64;
-        self.received.store(self.size, Ordering::Relaxed);
+        self.received.record(&buf[..n]);
         Ok(n)
     }
 }
@@ -499,22 +485,7 @@ pub fn export(
     received: Arc<AtomicU64>,
 ) -> Result<Value> {
     let started = Instant::now();
-    let options = p
-        .get("_split")
-        .or_else(|| p.get("split_options"))
-        .map(split::Options::from_value)
-        .transpose()?;
-    if options.is_none() && output.exists() && !overwrite {
-        return Err(failure("ODC-SAVE-001", "Destination already exists"));
-    }
-    let mut splitter = options
-        .map(|mut o| {
-            o.header = true;
-            o.delimiter = b',';
-            o.encoding = "utf8".into();
-            split::Splitter::new(output, text(p, "table", "data"), o)
-        })
-        .transpose()?;
+    let mut destination = DatabaseCsv::new(p, output, overwrite)?;
     let result = (|| -> Result<Value> {
         let s = Session::open(p, cancel.clone())?;
         let (select, count) = selection(p)?;
@@ -530,85 +501,15 @@ pub fn export(
             stream,
             chunk: Bytes::new(),
             offset: 0,
-            hash: Sha256::new(),
-            size: 0,
-            received: &received,
+            received: ReceivedCsv::new(&received),
         };
-        let mut temporary = None;
-        if let Some(splitter) = splitter.as_mut() {
-            splitter.consume(
-                std::io::Read::chain(std::io::Cursor::new(vec![0xef, 0xbb, 0xbf]), &mut reader),
-                &cancel,
-            )?;
-            let header = csv::ReaderBuilder::new()
-                .has_headers(false)
-                .from_reader(splitter.header.as_slice())
-                .records()
-                .next()
-                .transpose()?
-                .map(|r| r.iter().map(str::to_owned).collect::<Vec<_>>())
-                .unwrap_or_default();
-            if n != splitter.rows || header != columns {
-                return Err(failure(
-                    "ODC-SAVE-001",
-                    "Split row count or header mismatch",
-                ));
-            }
-        } else {
-            let parent = output
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            let mut file = tempfile::Builder::new()
-                .prefix("pgcsv-")
-                .suffix(".part")
-                .tempfile_in(parent)?;
-            {
-                let mut writer = BufWriter::with_capacity(1024 * 1024, file.as_file_mut());
-                writer.write_all(&[0xef, 0xbb, 0xbf])?;
-                std::io::copy(&mut reader, &mut writer)?;
-                writer.flush()?;
-            }
-            file.as_file().sync_all()?;
-            crate::check_csv(
-                file.path(),
-                &json!({"rows":n}),
-                &json!({"columns":columns}),
-                &cancel,
-            )?;
-            temporary = Some(file);
-        }
-        let size = reader.size;
-        let digest = format!("{:x}", reader.hash.clone().finalize());
+        let pending = destination.stage(&mut reader, n, &columns, &cancel)?;
+        let received = reader.received.summary();
         drop(reader);
         s.rollback()?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err(failure("ODC-CANCEL-001", "Cancelled"));
-        }
-        if let Some(splitter) = splitter.as_ref() {
-            let mut r = splitter.complete(&cancel)?;
-            r["input_bytes"] = json!(size);
-            r["sha256_without_bom"] = json!(digest);
-            r["snapshot"] = json!(snapshot);
-            r["total_seconds"] = json!(started.elapsed().as_secs_f64());
-            r["transport"] = json!("ssh-stdio-postgres");
-            Ok(r)
-        } else {
-            let file = temporary.unwrap();
-            if overwrite {
-                file.persist(output)?;
-            } else {
-                file.persist_noclobber(output)?;
-            }
-            Ok(
-                json!({"rows":n,"bytes":size+3,"sha256_without_bom":digest,"snapshot":snapshot,"total_seconds":started.elapsed().as_secs_f64(),"output":output,"transport":"ssh-stdio-postgres"}),
-            )
-        }
+        pending.finish(received, snapshot, started, "ssh-stdio-postgres", &cancel)
     })();
-    result.map_err(|e| match splitter.as_ref() {
-        Some(s) => s.incomplete_error(e).into(),
-        None => e,
-    })
+    result.map_err(|error| destination.incomplete_error(error))
 }
 #[cfg(test)]
 mod tests {
@@ -628,6 +529,14 @@ mod tests {
         assert!(sql.contains("\"a\"\"b\".\"x;DROP TABLE y\""));
         assert!(sql.contains("'2026-01-01'' OR true --'"));
         assert!(identifier("a\0b").is_err());
+    }
+    #[test]
+    fn converted_aware_boundaries_reach_postgres_predicate_unchanged() {
+        let (select, count) = selection(&json!({"schema":"public","table":"readings","time_column":"measured_at","start":"2026-01-01T00:00:00.000Z","end":"2026-01-02T00:00:00.000Z"})).unwrap();
+        for sql in [select, count] {
+            assert!(sql.contains("\"measured_at\" >= '2026-01-01T00:00:00.000Z'"));
+            assert!(sql.contains("\"measured_at\" < '2026-01-02T00:00:00.000Z'"));
+        }
     }
     #[test]
     fn unsupported_endpoints_refuse_instead_of_fallback() {
@@ -650,7 +559,7 @@ mod tests {
     fn cancellation_interrupts_a_stalled_future() {
         let rt = Runtime::new().unwrap();
         let cancel = AtomicBool::new(true);
-        let result = rt.block_on(controlled(
+        let result = rt.block_on(database_operation(
             std::future::pending::<Result<()>>(),
             &cancel,
             Duration::from_secs(10),

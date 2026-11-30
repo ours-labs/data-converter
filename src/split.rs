@@ -11,6 +11,15 @@ use std::{
 
 const BOM: &[u8] = b"\xef\xbb\xbf";
 const MAX_RECORD: usize = 64 * 1024 * 1024;
+const CANCELLED: &str = "ODC-CANCEL-001: Cancelled";
+
+fn record_error(number: u64, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    if error.to_string().starts_with("ODC-CANCEL-001:") {
+        error
+    } else {
+        format!("CSV record {number}: {error}").into()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -75,7 +84,7 @@ fn record<R: BufRead>(
     let (mut state, mut fields) = (0u8, 1usize); // start, unquoted, quoted, after quote
     loop {
         if raw.len() % 8192 == 0 && cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+            return Err(CANCELLED.into());
         }
         let buf = r.fill_buf()?;
         if buf.is_empty() {
@@ -236,7 +245,7 @@ impl Splitter {
         loop {
             number += 1;
             let row = record(&mut reader, self.options.delimiter, cancel)
-                .map_err(|e| format!("CSV record {number}: {e}"))?;
+                .map_err(|e| record_error(number, e))?;
             let Some((raw, fields)) = row else {
                 break;
             };
@@ -271,7 +280,7 @@ impl Splitter {
         }
         self.flush()?;
         if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+            return Err(CANCELLED.into());
         }
         Ok(())
     }
@@ -283,7 +292,7 @@ impl Splitter {
     }
     pub fn complete(&self, cancel: &AtomicBool) -> Result<Value> {
         if cancel.load(Ordering::Relaxed) {
-            return Err("Cancelled".into());
+            return Err(CANCELLED.into());
         }
         if let Some(p) = &self.folder {
             fs::remove_file(p.join("INCOMPLETE.txt"))?;
@@ -313,8 +322,8 @@ pub fn inspect_file(input: &Path, options: &Options, cancel: &AtomicBool) -> Res
     }
     let mut records = 0u64;
     let mut width = None;
-    while let Some((raw, fields)) = record(&mut reader, options.delimiter, cancel)
-        .map_err(|e| format!("CSV record {}: {e}", records + 1))?
+    while let Some((raw, fields)) =
+        record(&mut reader, options.delimiter, cancel).map_err(|e| record_error(records + 1, e))?
     {
         records += 1;
         let valid = if options.encoding == "cp932" {
@@ -335,7 +344,7 @@ pub fn inspect_file(input: &Path, options: &Options, cancel: &AtomicBool) -> Res
         }
     }
     if cancel.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+        return Err(CANCELLED.into());
     }
     let after = fs::metadata(input)?;
     if before.len() != after.len() || before.modified()? != after.modified()? {
@@ -369,7 +378,7 @@ pub fn split_file(
     impl Read for Progress<'_> {
         fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
             if self.cancel.load(Ordering::Relaxed) {
-                return Err(std::io::Error::other("Cancelled"));
+                return Err(std::io::Error::other(CANCELLED));
             }
             let n = self.file.read(b)?;
             self.received.fetch_add(n as u64, Ordering::Relaxed);
@@ -641,21 +650,26 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let mut s = Splitter::new(dir.path(), "data", options(true, true, b',', "auto")).unwrap();
-        assert!(
+        assert_eq!(
             s.consume(b"h\na\n".as_slice(), &AtomicBool::new(true))
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            CANCELLED
         );
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
         s.consume(b"h\na\n".as_slice(), &AtomicBool::new(false))
             .unwrap();
-        assert!(s.complete(&AtomicBool::new(true)).is_err());
+        assert_eq!(
+            s.complete(&AtomicBool::new(true)).unwrap_err().to_string(),
+            CANCELLED
+        );
         assert!(s.folder.as_ref().unwrap().join("INCOMPLETE.txt").exists());
-        struct Broken(std::io::Cursor<Vec<u8>>);
+        struct Broken(std::io::Cursor<Vec<u8>>, &'static str);
         impl Read for Broken {
             fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
                 let n = self.0.read(b)?;
                 if n == 0 {
-                    Err(std::io::Error::other("simulated read failure"))
+                    Err(std::io::Error::other(self.1))
                 } else {
                     Ok(n)
                 }
@@ -664,11 +678,26 @@ mod tests {
         let mut s = Splitter::new(dir.path(), "broken", options(true, true, b',', "auto")).unwrap();
         assert!(
             s.consume(
-                Broken(std::io::Cursor::new(b"h\na\n".to_vec())),
+                Broken(
+                    std::io::Cursor::new(b"h\na\n".to_vec()),
+                    "simulated read failure"
+                ),
                 &AtomicBool::new(false)
             )
-            .is_err()
+            .unwrap_err()
+            .to_string()
+            .contains("CSV record 3: simulated read failure")
         );
+        assert!(s.folder.as_ref().unwrap().join("INCOMPLETE.txt").exists());
+        let mut s =
+            Splitter::new(dir.path(), "cancelled", options(true, true, b',', "auto")).unwrap();
+        let error = s
+            .consume(
+                Broken(std::io::Cursor::new(b"h\na\n".to_vec()), CANCELLED),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err();
+        assert_eq!(s.incomplete_error(error).lines().next(), Some(CANCELLED));
         assert!(s.folder.as_ref().unwrap().join("INCOMPLETE.txt").exists());
     }
 }

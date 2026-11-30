@@ -58,5 +58,11 @@
     "path": "selectors-MPL-2.0.txt",
     "url": "https://www.mozilla.org/media/MPL/2.0/index.txt",
     "sha256": "3f3d9e0024b1921b067d6f7f88deb4a60cbe7a78e76c64e3f1d7fc3b779b9d04"
+  },
+  {
+    "package": "keyed_priority_queue",
+    "path": "keyed_priority_queue-LICENSE.txt",
+    "url": "https://github.com/AngelicosPhosphoros/keyed_priority_queue/blob/2656a970a1ff174010bb8ebfb676f922d2d59599/LICENSE.md",
+    "sha256": "824f627ec8266fa82057490c3d0982c9b327dca9de1c3c77ebb0128a13621a13"
   }
 ]

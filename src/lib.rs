@@ -1,15 +1,21 @@
 pub mod cli;
+pub mod consent;
+mod discovery;
+mod mysql;
 mod native;
+#[cfg(windows)]
+pub mod preuse_reader;
 pub mod settings;
 pub mod split;
 mod update;
 
 use serde_json::{Value, json};
-#[cfg(test)]
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::io::{BufRead, BufReader};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufWriter, Read, Write},
     path::Path,
     process::{Command, Stdio},
     sync::{
@@ -17,12 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
-};
-#[cfg(test)]
-use std::{
-    io::{BufRead, BufReader, BufWriter},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -133,6 +134,12 @@ fn validate(profile: &Value) -> Result<()> {
             return Err("secrets must remain on the server".into());
         }
     }
+    if profile
+        .get("db_type")
+        .is_some_and(|kind| !matches!(kind.as_str(), Some("postgres" | "mysql")))
+    {
+        return Err("ODC-CONFIG-001: Unsupported database type".into());
+    }
     if let Some(columns) = profile.get("columns") {
         let cols = columns.as_array().ok_or("columns must be an array")?;
         if cols.is_empty() || cols.iter().any(|c| c.as_str().is_none()) {
@@ -190,8 +197,14 @@ pub fn query(profile: &Value) -> Result<Value> {
     validate(profile)?;
     if matches!(profile["action"].as_str(), Some("connect" | "ssh")) {
         query_command(&json!({"action":"connect"}), ssh_command(profile)?)
+    } else if profile["action"] == "servers" {
+        discovery::query(profile)
     } else {
-        native::query(profile)
+        if profile["db_type"].as_str() == Some("mysql") {
+            mysql::query(profile)
+        } else {
+            native::query(profile)
+        }
     }
 }
 
@@ -274,11 +287,204 @@ fn query_command(profile: &Value, mut command: Command) -> Result<Value> {
     Ok(serde_json::from_slice(&stdout)?)
 }
 
+const UTF8_BOM: [u8; 3] = [0xef, 0xbb, 0xbf];
+
+fn database_error(code: &str, detail: &str) -> Box<dyn std::error::Error> {
+    format!("{code}: {detail}").into()
+}
+
+async fn database_operation<T>(
+    future: impl std::future::Future<Output = Result<T>>,
+    cancel: &AtomicBool,
+    limit: Duration,
+) -> Result<T> {
+    tokio::select! {
+        result = tokio::time::timeout(limit, future) => {
+            result.map_err(|_| database_error("ODC-TIMEOUT-001", "Operation timed out"))?
+        }
+        _ = async {
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        } => Err(database_error("ODC-CANCEL-001", "Cancelled")),
+    }
+}
+
+struct ReceivedCsv<'a> {
+    counter: &'a AtomicU64,
+    hash: Sha256,
+    size: u64,
+}
+
+impl<'a> ReceivedCsv<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        Self {
+            counter,
+            hash: Sha256::new(),
+            size: 0,
+        }
+    }
+
+    fn record(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+        self.size += bytes.len() as u64;
+        self.counter.store(self.size, Ordering::Relaxed);
+    }
+
+    fn summary(&self) -> (u64, String) {
+        (self.size, format!("{:x}", self.hash.clone().finalize()))
+    }
+}
+
+struct DatabaseCsv<'a> {
+    output: &'a Path,
+    overwrite: bool,
+    splitter: Option<split::Splitter>,
+}
+
+enum PendingCsv<'a> {
+    Split(&'a split::Splitter),
+    Single {
+        output: &'a Path,
+        overwrite: bool,
+        file: tempfile::NamedTempFile,
+        rows: u64,
+    },
+}
+
+impl<'a> DatabaseCsv<'a> {
+    fn new(profile: &Value, output: &'a Path, overwrite: bool) -> Result<Self> {
+        let options = profile
+            .get("_split")
+            .or_else(|| profile.get("split_options"))
+            .map(split::Options::from_value)
+            .transpose()?;
+        if options.is_none() && output.exists() && !overwrite {
+            return Err(database_error("ODC-SAVE-001", "Destination already exists"));
+        }
+        let splitter = options
+            .map(|mut options| {
+                options.header = true;
+                options.delimiter = b',';
+                options.encoding = "utf8".into();
+                let table = profile["table"].as_str().unwrap_or("data");
+                split::Splitter::new(output, table, options)
+            })
+            .transpose()?;
+        Ok(Self {
+            output,
+            overwrite,
+            splitter,
+        })
+    }
+
+    fn stage(
+        &mut self,
+        mut reader: impl Read,
+        rows: u64,
+        columns: &[String],
+        cancel: &AtomicBool,
+    ) -> Result<PendingCsv<'_>> {
+        if let Some(splitter) = &mut self.splitter {
+            splitter.consume(std::io::Cursor::new(UTF8_BOM).chain(reader), cancel)?;
+            let header = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .from_reader(splitter.header.as_slice())
+                .records()
+                .next()
+                .transpose()?
+                .unwrap_or_default();
+            if rows != splitter.rows || !header.iter().eq(columns.iter().map(String::as_str)) {
+                return Err(database_error(
+                    "ODC-SAVE-001",
+                    "Split row count or header mismatch",
+                ));
+            }
+            return Ok(PendingCsv::Split(splitter));
+        }
+        let parent = self
+            .output
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut file = tempfile::Builder::new()
+            .prefix("pgcsv-")
+            .suffix(".part")
+            .tempfile_in(parent)?;
+        {
+            let mut writer = BufWriter::with_capacity(1024 * 1024, file.as_file_mut());
+            writer.write_all(&UTF8_BOM)?;
+            std::io::copy(&mut reader, &mut writer)?;
+            writer.flush()?;
+        }
+        file.as_file().sync_all()?;
+        check_csv(
+            file.path(),
+            &json!({"rows": rows}),
+            &json!({"columns": columns}),
+            cancel,
+        )?;
+        Ok(PendingCsv::Single {
+            output: self.output,
+            overwrite: self.overwrite,
+            file,
+            rows,
+        })
+    }
+
+    fn incomplete_error(&self, error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        match &self.splitter {
+            Some(splitter) => splitter.incomplete_error(error).into(),
+            None => error,
+        }
+    }
+}
+
+impl PendingCsv<'_> {
+    fn finish(
+        self,
+        (size, digest): (u64, String),
+        snapshot: Option<String>,
+        started: Instant,
+        transport: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Value> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(database_error("ODC-CANCEL-001", "Cancelled"));
+        }
+        let mut result = match self {
+            Self::Split(splitter) => {
+                let mut result = splitter.complete(cancel)?;
+                result["input_bytes"] = json!(size);
+                result
+            }
+            Self::Single {
+                output,
+                overwrite,
+                file,
+                rows,
+            } => {
+                if overwrite {
+                    file.persist(output)?;
+                } else {
+                    file.persist_noclobber(output)?;
+                }
+                json!({"rows": rows, "bytes": size + UTF8_BOM.len() as u64, "output": output})
+            }
+        };
+        result["sha256_without_bom"] = json!(digest);
+        result["snapshot"] = json!(snapshot);
+        result["total_seconds"] = json!(started.elapsed().as_secs_f64());
+        result["transport"] = json!(transport);
+        Ok(result)
+    }
+}
+
 fn check_csv(path: &Path, metadata: &Value, start: &Value, cancel: &AtomicBool) -> Result<u64> {
     let mut file = fs::File::open(path)?;
     let mut bom = [0u8; 3];
     file.read_exact(&mut bom)?;
-    if bom != [0xef, 0xbb, 0xbf] {
+    if bom != UTF8_BOM {
         return Err("UTF-8 BOM missing".into());
     }
     let mut reader = csv::ReaderBuilder::new().flexible(false).from_reader(file);
@@ -327,7 +533,11 @@ pub fn export_progress(
     received: Arc<AtomicU64>,
 ) -> Result<Value> {
     validate(profile)?;
-    native::export(profile, output, overwrite, cancel, received)
+    if profile["db_type"].as_str() == Some("mysql") {
+        mysql::export(profile, output, overwrite, cancel, received)
+    } else {
+        native::export(profile, output, overwrite, cancel, received)
+    }
 }
 
 #[cfg(test)]
@@ -558,8 +768,15 @@ fn export_transport(
 }
 
 pub fn run_cli() -> Result<()> {
-    let _runtime = settings::runtime_lock(false)?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [flag] if flag == "-h" || flag == "--help") {
+        println!(
+            "usage: pgcsv PROFILE.json OUTPUT.csv [--overwrite]\nReview with odc consent show"
+        );
+        return Ok(());
+    }
+    consent::require()?;
+    let _runtime = settings::runtime_lock(false)?;
     if args.first().map(String::as_str) == Some("split") {
         if args.len() != 4 {
             return Err("usage: pgcsv split INPUT.csv PARENT_FOLDER OPTIONS.json".into());
@@ -602,6 +819,164 @@ pub fn run_cli() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_csv_stages_exact_bytes_before_overwrite() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("data.csv");
+        fs::write(&output, b"original")?;
+        let columns = ["first".into(), "second".into()];
+        let body = b"first,second\n,\"\"\n";
+        let cancel = AtomicBool::new(false);
+        let mut destination = DatabaseCsv::new(&json!({}), &output, true)?;
+
+        let pending = destination.stage(&body[..], 1, &columns, &cancel)?;
+        assert_eq!(fs::read(&output)?, b"original");
+        cancel.store(true, Ordering::Relaxed);
+        let finish = pending.finish((0, String::new()), None, Instant::now(), "test", &cancel);
+        assert_eq!(finish.unwrap_err().to_string(), "ODC-CANCEL-001: Cancelled");
+        assert_eq!(fs::read(&output)?, b"original");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+
+        cancel.store(false, Ordering::Relaxed);
+        assert!(destination.stage(&body[..], 2, &columns, &cancel).is_err());
+        assert_eq!(fs::read(&output)?, b"original");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        let received = AtomicU64::new(0);
+        let mut stats = ReceivedCsv::new(&received);
+        stats.record(&body[..5]);
+        assert_eq!(received.load(Ordering::Relaxed), 5);
+        stats.record(&body[5..]);
+        assert_eq!(received.load(Ordering::Relaxed), body.len() as u64);
+        let result = destination.stage(&body[..], 1, &columns, &cancel)?.finish(
+            stats.summary(),
+            Some("test snapshot".into()),
+            Instant::now(),
+            "ssh-stdio-postgres",
+            &cancel,
+        )?;
+        let expected = [UTF8_BOM.as_slice(), body].concat();
+        assert_eq!(fs::read(&output)?, expected);
+        assert_eq!(result["bytes"], expected.len());
+        assert_eq!(
+            result["sha256_without_bom"],
+            format!("{:x}", Sha256::digest(body))
+        );
+        assert_eq!(result["snapshot"], "test snapshot");
+        assert_eq!(result["transport"], "ssh-stdio-postgres");
+        Ok(())
+    }
+
+    #[test]
+    fn database_csv_refuses_a_destination_created_after_staging() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("data.csv");
+        let profile = json!({});
+        let cancel = AtomicBool::new(false);
+        let mut destination = DatabaseCsv::new(&profile, &output, false)?;
+        let pending = destination.stage(&b"field\ntext\n"[..], 1, &["field".into()], &cancel)?;
+        fs::write(&output, b"concurrent file")?;
+        let result = pending.finish((0, String::new()), None, Instant::now(), "test", &cancel);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&output)?, b"concurrent file");
+        drop(result);
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        assert_eq!(
+            DatabaseCsv::new(&profile, &output, false)
+                .err()
+                .unwrap()
+                .to_string(),
+            "ODC-SAVE-001: Destination already exists"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn database_csv_split_repeats_header_and_marks_invalid_output_incomplete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let profile = json!({
+            "table": "fixture",
+            "split_options": {
+                "limit": 2, "count_header": true, "header": false, "delimiter": ";", "encoding": "cp932"
+            }
+        });
+        let cancel = AtomicBool::new(false);
+        let body = b"first,second\n,\"\"\n\"line\nbreak\",data\n";
+        let columns = ["first".into(), "second".into()];
+        let mut destination = DatabaseCsv::new(&profile, dir.path(), false)?;
+        let result = destination.stage(&body[..], 2, &columns, &cancel)?.finish(
+            (body.len() as u64, "fixture digest".into()),
+            None,
+            Instant::now(),
+            "ssh-tls-mysql",
+            &cancel,
+        )?;
+        assert_eq!(result["files"], 2);
+        assert_eq!(result["input_bytes"], body.len());
+        let output = Path::new(result["output"].as_str().unwrap());
+        let mut csvs = fs::read_dir(output)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        csvs.sort();
+        assert_eq!(csvs.len(), 2);
+        for (path, body) in csvs.iter().zip([
+            &b"first,second\n,\"\"\n"[..],
+            &b"first,second\n\"line\nbreak\",data\n"[..],
+        ]) {
+            assert_eq!(fs::read(path)?, [UTF8_BOM.as_slice(), body].concat());
+        }
+
+        let mut invalid = DatabaseCsv::new(&profile, dir.path(), false)?;
+        let error = invalid
+            .stage(&body[..], 2, &["wrong".into(), "second".into()], &cancel)
+            .err()
+            .unwrap();
+        let error = invalid.incomplete_error(error).to_string();
+        let (message, incomplete) = error.split_once("\nIncomplete folder: ").unwrap();
+        assert_eq!(message, "ODC-SAVE-001: Split row count or header mismatch");
+        assert!(Path::new(incomplete).join("INCOMPLETE.txt").is_file());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_operation_preserves_driver_errors_timeout_and_cancellation() {
+        let cancel = AtomicBool::new(false);
+        let limit = Duration::from_secs(1);
+        assert_eq!(
+            database_operation(async { Ok(42) }, &cancel, limit)
+                .await
+                .unwrap(),
+            42
+        );
+        let driver_error = database_operation(
+            async { Err::<(), _>("driver error".into()) },
+            &cancel,
+            limit,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(driver_error.to_string(), "driver error");
+        let timeout = database_operation(
+            std::future::pending::<Result<()>>(),
+            &cancel,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(timeout.to_string(), "ODC-TIMEOUT-001: Operation timed out");
+        let (_, cancelled) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                cancel.store(true, Ordering::Relaxed);
+            },
+            database_operation(std::future::pending::<Result<()>>(), &cancel, limit),
+        );
+        assert_eq!(
+            cancelled.unwrap_err().to_string(),
+            "ODC-CANCEL-001: Cancelled"
+        );
+    }
+
     #[test]
     fn ssh_probe_is_fixed_and_does_not_send_database_credentials() {
         let p = json!({"ssh_host":"pi@example-host","action":"connect","remote_python":"not-a-path","_database":{"password":"never-send"}});

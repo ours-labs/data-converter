@@ -79,6 +79,21 @@ fn verify(path: &Path, size: u64, digest: &str) -> Result<()> {
     }
     Ok(())
 }
+
+fn download_installer(reader: impl Read, path: &Path, release: &Release) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    let copied = std::io::copy(&mut reader.take(release.size + 1), &mut file)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    if copied != release.size {
+        return Err("Installer download size mismatch".into());
+    }
+    verify(path, release.size, &release.digest)
+}
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
@@ -133,24 +148,8 @@ pub(crate) fn run(check: bool, yes: bool, interactive: bool) -> Result<()> {
     }
     let temp = tempfile::Builder::new().prefix("odc-update-").tempdir()?;
     let installer = temp.path().join("setup.exe");
-    let mut file = std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&installer)?;
-    let mut reader = client
-        .get(&latest.url)
-        .call()?
-        .into_body()
-        .into_reader()
-        .take(latest.size + 1);
-    let copied = std::io::copy(&mut reader, &mut file)?;
-    file.flush()?;
-    file.sync_all()?;
-    drop(file);
-    if copied != latest.size {
-        return Err("Installer download size mismatch".into());
-    }
-    verify(&installer, latest.size, &latest.digest)?;
+    let reader = client.get(&latest.url).call()?.into_body().into_reader();
+    download_installer(reader, &installer, &latest)?;
     let helper = temp.path().join("update-helper.exe");
     std::fs::copy(std::env::current_exe()?, &helper)?;
     let retained = temp.keep();
@@ -216,6 +215,13 @@ pub(crate) fn install(args: &[String]) -> Result<()> {
         format!("Installer exit: {:?}\n", result.code()),
     )?;
     drop(guard);
+    if result.code() == Some(9) {
+        std::fs::write(dir.join("result.txt"), "ODC-CONSENT-001: Re-run the verified installer interactively from the official release to review the current notice.
+")?;
+        return Err(
+            "ODC-CONSENT-001: The installer requires acknowledgement of the current notice".into(),
+        );
+    }
     if !result.success() {
         return Err("Installer did not complete successfully".into());
     }
@@ -243,13 +249,21 @@ mod tests {
         }
     }
     #[test]
-    fn corrupted_download_never_executes() {
+    fn download_is_bounded_and_verified_before_handoff() {
+        let mut metadata = fixture();
+        metadata["assets"][0]["digest"] = json!(format!("sha256:{:x}", Sha256::digest(b"abc")));
+        let release = release(&metadata).unwrap();
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("setup.exe");
-        std::fs::write(&p, b"abc").unwrap();
-        let digest = format!("{:x}", Sha256::digest(b"abc"));
-        assert!(verify(&p, 3, &digest).is_ok());
-        assert!(verify(&p, 4, &digest).is_err());
-        assert!(verify(&p, 3, &"a".repeat(64)).is_err());
+        download_installer(&b"abc"[..], &p, &release).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"abc");
+        assert!(download_installer(&b"abc"[..], &p, &release).is_err());
+        assert!(download_installer(&b"ab"[..], &d.path().join("short"), &release).is_err());
+        assert!(download_installer(&b"abd"[..], &d.path().join("wrong-hash"), &release).is_err());
+        let oversized = d.path().join("oversized");
+        assert!(download_installer(std::io::repeat(b'x'), &oversized, &release).is_err());
+        assert_eq!(std::fs::metadata(oversized).unwrap().len(), 4);
+        std::fs::write(&p, b"abd").unwrap();
+        assert!(verify(&p, release.size, &release.digest).is_err());
     }
 }
